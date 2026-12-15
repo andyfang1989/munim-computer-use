@@ -10,13 +10,7 @@ use serde_json::{Value, json};
 /// `name` is the tunable without its prefix (`BROWSER`); an embedder's
 /// `envPrefix` is read first (see identity.rs).
 pub fn env_flag_disabled(name: &str) -> bool {
-    match crate::identity::env_var(name).ok_or(()) {
-        Ok(raw) => {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            matches!(trimmed.as_str(), "0" | "false" | "off" | "no")
-        }
-        Err(_) => false,
-    }
+    crate::identity::env_flag(name) == Some(false)
 }
 
 pub fn browser_control_enabled() -> bool {

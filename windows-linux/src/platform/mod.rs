@@ -217,11 +217,7 @@ pub fn format_app_list(mut apps: Vec<AppInfo>) -> String {
 /// transcript, so a password field is handed to the user instead.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub fn secure_field_input_allowed() -> bool {
-    secure_field_flag_allows(crate::identity::env_var("ALLOW_SECURE_FIELD_INPUT").as_deref())
-}
-
-fn secure_field_flag_allows(value: Option<&str>) -> bool {
-    value == Some("1")
+    crate::identity::env_flag("ALLOW_SECURE_FIELD_INPUT").unwrap_or(false)
 }
 
 /// What `type_text` / `set_value` say after focusing a password field for the
@@ -375,11 +371,7 @@ mod tests {
 
     #[test]
     fn password_fields_are_refused_unless_the_user_opts_in() {
-        use super::{secure_field_flag_allows, secure_field_handback};
-        assert!(!secure_field_flag_allows(None));
-        assert!(!secure_field_flag_allows(Some("0")));
-        assert!(!secure_field_flag_allows(Some("")));
-        assert!(secure_field_flag_allows(Some("1")));
+        use super::secure_field_handback;
         let message = secure_field_handback(7);
         assert!(message.contains("e7 is a password field"), "{message}");
         assert!(message.contains("do not retry"), "{message}");
