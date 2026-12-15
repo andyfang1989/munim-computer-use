@@ -1069,6 +1069,30 @@ test("a debugger session Chrome ended is attached again on the next command", as
   pageEval = () => ({ result: { value: {} } });
 });
 
+test("two calls that reach an unattached tab at once share one attach", async () => {
+  const tab = (await call("open_tab", { url: "https://shop.example/two" })).tabId;
+  const realAttach = chrome.debugger.attach;
+  let calls = 0;
+  let held = false;
+  // Chrome allows one debugger per tab and refuses a second attach.
+  chrome.debugger.attach = async (target, version) => {
+    calls++;
+    if (held) throw new Error(`Another debugger is already attached to the tab with id: ${target.tabId}.`);
+    held = true;
+    await new Promise((resume) => setTimeout(resume, 20));
+    return realAttach(target, version);
+  };
+  try {
+    await vm.runInContext(`Promise.all([attach(${tab}), attach(${tab})])`, extensionContext);
+    assert.equal(calls, 1, "one chrome.debugger.attach for both callers");
+    await call("snapshot", { tabId: tab });
+    assert.equal(calls, 1, "the next command reuses the session");
+  } finally {
+    chrome.debugger.attach = realAttach;
+    await call("close_tab", { tabId: tab });
+  }
+});
+
 test("snapshot forwards bounded pagination and refuses malformed options before evaluation", async () => {
   const expressions = [];
   pageEval = (method, params) => {
