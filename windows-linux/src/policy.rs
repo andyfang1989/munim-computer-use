@@ -15,8 +15,11 @@
 //! runs in the background still goes ahead; a tool argument cannot override it.
 //!
 //! `"uploads"` (a list of folders) limits browser_upload_file to files inside
-//! those folders; `~/` stands for the user's home. Without it any readable
-//! file can be attached, as before.
+//! those folders; `~/` stands for the user's home. Both the file and the
+//! folders are resolved on disk before matching, so `..` or a symlink cannot
+//! point out of an allowed folder, and a broken file blocks every upload the
+//! way it blocks apps and the foreground. Without it any readable file can be
+//! attached, as before.
 //!
 //! Each rule is `allow`, `ask` (the user approves once per server process) or
 //! `block`. Apps match their name or id exactly, ignoring case; sites match a
@@ -135,11 +138,26 @@ impl Policy {
 
     /// Whether browser_upload_file may attach `file`: anything when the file
     /// names no upload folders, otherwise only what is inside one of them.
+    ///
+    /// A broken policy file blocks every upload, like everything else it could
+    /// have covered, so a typo cannot quietly turn a block into an allow. The
+    /// file and each folder are resolved on disk before the prefix match, so a
+    /// `..` segment, a symlink out of the folder, or (on Windows) a differently
+    /// cased spelling cannot slip a file past the folders the user listed.
     pub fn check_upload(&self, file: &Path) -> std::result::Result<(), String> {
+        if let Some(error) = &self.error {
+            return Err(format!("cannot be attached: {error}, so uploads are blocked until it is fixed"));
+        }
         if self.uploads.is_empty() {
             return Ok(());
         }
-        if self.uploads.iter().any(|folder| file.starts_with(folder)) {
+        let real = std::fs::canonicalize(file)
+            .map_err(|error| format!("cannot be resolved on this computer: {error}"))?;
+        if self
+            .uploads
+            .iter()
+            .any(|folder| std::fs::canonicalize(folder).is_ok_and(|folder| real.starts_with(folder)))
+        {
             return Ok(());
         }
         let folders: Vec<String> = self.uploads.iter().map(|folder| folder.display().to_string()).collect();
@@ -390,6 +408,19 @@ fn confirm(_title: &str, _message: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{Policy, Rule};
+    use std::path::{Path, PathBuf};
+
+    /// A fresh empty directory under the system temp dir, for the upload tests
+    /// that need real files: `check_upload` resolves paths on disk, so the
+    /// files and folders it compares have to exist.
+    fn temp_sandbox() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("munim-upload-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn apps_match_name_or_id_ignoring_case_and_fall_back_to_star() {
@@ -444,22 +475,115 @@ mod tests {
 
     #[test]
     fn uploads_limit_attachments_to_the_listed_folders() {
-        use std::path::Path;
-        let policy = Policy::parse(r#"{"uploads": ["/home/me/Downloads/agent", "/srv/share"]}"#).unwrap();
-        assert_eq!(policy.check_upload(Path::new("/home/me/Downloads/agent/resume.pdf")), Ok(()));
-        assert_eq!(policy.check_upload(Path::new("/srv/share/a/b/c.txt")), Ok(()));
-        let refused = policy.check_upload(Path::new("/home/me/.ssh/id_rsa")).unwrap_err();
+        let root = temp_sandbox();
+        let agent = root.join("agent");
+        let share = root.join("share");
+        std::fs::create_dir_all(share.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::create_dir_all(&agent).unwrap();
+        let inside_agent = agent.join("resume.pdf");
+        let inside_share = share.join("a/b/c.txt");
+        let outside = root.join("id_rsa");
+        // A sibling whose name only starts the same ("shared" vs "share").
+        let sibling = root.join("shared/c.txt");
+        for file in [&inside_agent, &inside_share, &outside, &sibling] {
+            std::fs::write(file, b"x").unwrap();
+        }
+
+        let policy = Policy { uploads: vec![agent.clone(), share.clone()], ..Policy::default() };
+        assert_eq!(policy.check_upload(&inside_agent), Ok(()));
+        assert_eq!(policy.check_upload(&inside_share), Ok(()));
+        let refused = policy.check_upload(&outside).unwrap_err();
         assert!(refused.contains("outside the folders"), "{refused}");
-        assert!(refused.contains("/home/me/Downloads/agent"), "{refused}");
-        // A folder whose name only starts the same is another folder.
-        assert!(policy.check_upload(Path::new("/srv/shared/c.txt")).is_err());
+        assert!(refused.contains(&agent.display().to_string()), "{refused}");
+        assert!(policy.check_upload(&sibling).is_err());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn uploads_are_unrestricted_until_the_file_names_folders() {
-        use std::path::Path;
-        assert_eq!(Policy::parse("{}").unwrap().check_upload(Path::new("/etc/hosts")), Ok(()));
-        assert_eq!(Policy::parse(r#"{"uploads": null}"#).unwrap().check_upload(Path::new("/etc/hosts")), Ok(()));
+        // With no folders listed the check never touches the disk, so the path
+        // need not even exist.
+        assert_eq!(Policy::parse("{}").unwrap().check_upload(Path::new("/no/such/file")), Ok(()));
+        assert_eq!(Policy::parse(r#"{"uploads": null}"#).unwrap().check_upload(Path::new("/no/such/file")), Ok(()));
+    }
+
+    // Finding 1: a broken policy file must fail closed for uploads, the way it
+    // already does for apps and the foreground — otherwise a typo silently
+    // turns a block into an allow.
+    #[test]
+    fn a_broken_policy_file_blocks_uploads_instead_of_allowing() {
+        // Even with no folders listed (uploads empty), the error wins.
+        let broken = Policy { error: Some("the policy file is invalid: oops".into()), ..Policy::default() };
+        assert!(broken.uploads.is_empty());
+        let refused = broken.check_upload(Path::new("/etc/hosts")).unwrap_err();
+        assert!(refused.contains("invalid"), "{refused}");
+        // End to end: a mistake in the uploads key itself invalidates the file,
+        // and current() turns that into an error policy — which now blocks
+        // rather than leaving uploads wide open.
+        let reason = Policy::parse(r#"{"uploads": ["Downloads"]}"#).unwrap_err();
+        let errored = Policy { error: Some(reason), ..Policy::default() };
+        assert!(errored.check_upload(Path::new("/etc/hosts")).is_err());
+    }
+
+    // Finding 2: a path that spells its way inside an allowed folder but
+    // resolves outside it (via `..`) must be refused — the check and the file
+    // Chrome actually opens have to agree.
+    #[test]
+    fn uploads_reject_a_path_that_escapes_the_folder_with_dotdot() {
+        let root = temp_sandbox();
+        let agent = root.join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        let ok = agent.join("ok.txt");
+        let secret = root.join("secret.txt");
+        std::fs::write(&ok, b"x").unwrap();
+        std::fs::write(&secret, b"x").unwrap();
+
+        let policy = Policy { uploads: vec![agent.clone()], ..Policy::default() };
+        assert_eq!(policy.check_upload(&ok), Ok(()));
+        let escape = agent.join("../secret.txt");
+        assert!(policy.check_upload(&escape).is_err(), "a ../ escape must be refused");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Finding 2 (symlink variant): a symlink that sits inside an allowed folder
+    // but points outside it must be refused.
+    #[cfg(unix)]
+    #[test]
+    fn uploads_reject_a_symlink_that_points_outside_the_folder() {
+        let root = temp_sandbox();
+        let agent = root.join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, b"x").unwrap();
+        let link = agent.join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let policy = Policy { uploads: vec![agent.clone()], ..Policy::default() };
+        assert!(policy.check_upload(&link).is_err(), "a symlink out of the folder must be refused");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Finding 3: on Windows a folder and an attached path that differ only in
+    // case are the same folder, so the file is allowed. Resolving both sides on
+    // disk normalizes the casing. (Runs on Windows CI; gated off elsewhere.)
+    #[cfg(windows)]
+    #[test]
+    fn uploads_match_case_insensitively_on_windows() {
+        let root = temp_sandbox();
+        let agent = root.join("Agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        let file = agent.join("File.PDF");
+        std::fs::write(&file, b"x").unwrap();
+
+        let policy = Policy { uploads: vec![root.join("agent")], ..Policy::default() };
+        let wrong_case = root.join("AGENT").join("file.pdf");
+        assert_eq!(policy.check_upload(&wrong_case), Ok(()));
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -468,10 +592,12 @@ mod tests {
         assert!(error.contains("must list absolute folders"), "{error}");
         assert!(Policy::parse(r#"{"uploads": "/tmp"}"#).is_err());
         assert!(Policy::parse(r#"{"uploads": [7]}"#).is_err());
+        // Blank rows name no folder and are skipped, not treated as errors.
+        assert!(Policy::parse(r#"{"uploads": ["", "  "]}"#).unwrap().uploads.is_empty());
+        // "~/" expands to the user's home, and the stored folder is absolute.
         if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
             let policy = Policy::parse(r#"{"uploads": ["~/Downloads"]}"#).unwrap();
-            let inside = std::path::PathBuf::from(home).join("Downloads").join("a.pdf");
-            assert_eq!(policy.check_upload(&inside), Ok(()));
+            assert_eq!(policy.uploads, vec![PathBuf::from(home).join("Downloads")]);
         }
     }
 
