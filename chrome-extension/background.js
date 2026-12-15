@@ -844,8 +844,27 @@ function assertOwned(clientId, tabId) {
 
 // ── DevTools protocol ───────────────────────────────────────────────────────
 
+/** tabId → the attach in progress, so callers that arrive meanwhile share it. */
+const attaching = new Map();
+
+/// Attach the debugger to a tab, once. Two calls can reach a tab that is not
+/// attached at the same moment: a screenshot's Page.stopScreencast, which is
+/// not awaited, and the command after it, or a sign-in prompt's page watch and
+/// the fill that follows the answer. Each called chrome.debugger.attach, and
+/// Chrome refused the second with "Another debugger is already attached", so
+/// that command failed. A call that finds an attach in progress now waits for
+/// that one instead of starting its own.
 async function attach(tabId) {
   if (attached.has(tabId)) return;
+  const inProgress = attaching.get(tabId);
+  if (inProgress) return inProgress;
+  const started = attachOnce(tabId);
+  attaching.set(tabId, started);
+  await started;
+  attaching.delete(tabId);
+}
+
+async function attachOnce(tabId) {
   await chrome.debugger.attach({ tabId }, "1.3");
   attached.add(tabId);
   // A tab Chrome is not showing gets no frames, and Chrome holds or drops the
