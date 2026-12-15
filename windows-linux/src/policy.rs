@@ -14,6 +14,10 @@
 //! Under `block` those calls refuse with `foreground_required` and work that
 //! runs in the background still goes ahead; a tool argument cannot override it.
 //!
+//! `"uploads"` (a list of folders) limits browser_upload_file to files inside
+//! those folders; `~/` stands for the user's home. Without it any readable
+//! file can be attached, as before.
+//!
 //! Each rule is `allow`, `ask` (the user approves once per server process) or
 //! `block`. Apps match their name or id exactly, ignoring case; sites match a
 //! host and its subdomains, and the most specific pattern wins. `*` sets the
@@ -26,7 +30,7 @@
 //! ignored: a typo must not quietly turn a block into an allow.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -66,6 +70,9 @@ pub struct Policy {
     sites: Vec<(String, Rule)>,
     /// Taking the foreground or the real pointer; unset means allow.
     foreground: Option<Rule>,
+    /// Folders browser_upload_file may attach files from. Empty when the file
+    /// sets none, and then any readable file can be attached, as before.
+    uploads: Vec<PathBuf>,
     /// Why the file could not be used, when it exists but is not valid.
     error: Option<String>,
 }
@@ -99,7 +106,47 @@ impl Policy {
                     .ok_or("\"foreground\" must be \"allow\", \"ask\" or \"block\"")?,
             ),
         };
-        Ok(Self { apps: section("apps")?, sites: section("sites")?, foreground, error: None })
+        let uploads = match root.get("uploads") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut folders = Vec::new();
+                for item in items {
+                    let Some(raw) = item.as_str() else {
+                        return Err("\"uploads\" must be a list of folder paths".into());
+                    };
+                    // A settings screen that saves an empty row must not
+                    // invalidate the whole file; a blank entry names no folder.
+                    let raw = raw.trim();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let folder = expand_home(raw);
+                    if !folder.is_absolute() {
+                        return Err(format!("\"uploads\" must list absolute folders (or ~/…), not \"{raw}\""));
+                    }
+                    folders.push(folder);
+                }
+                folders
+            }
+            Some(_) => return Err("\"uploads\" must be a list of folder paths".into()),
+        };
+        Ok(Self { apps: section("apps")?, sites: section("sites")?, foreground, uploads, error: None })
+    }
+
+    /// Whether browser_upload_file may attach `file`: anything when the file
+    /// names no upload folders, otherwise only what is inside one of them.
+    pub fn check_upload(&self, file: &Path) -> std::result::Result<(), String> {
+        if self.uploads.is_empty() {
+            return Ok(());
+        }
+        if self.uploads.iter().any(|folder| file.starts_with(folder)) {
+            return Ok(());
+        }
+        let folders: Vec<String> = self.uploads.iter().map(|folder| folder.display().to_string()).collect();
+        Err(format!(
+            "is outside the folders the user's Computer Use policy allows uploads from ({}) — do not try to reach it another way",
+            folders.join(", ")
+        ))
     }
 
     /// The rule for an app, matched on its name or id.
@@ -149,6 +196,16 @@ impl Policy {
             return Rule::Block;
         }
         self.foreground.unwrap_or(Rule::Allow)
+    }
+}
+
+/// `~/Downloads` → the user's Downloads folder; anything else as written.
+fn expand_home(raw: &str) -> PathBuf {
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    match (rest, home) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(raw),
     }
 }
 
@@ -383,6 +440,39 @@ mod tests {
     fn an_invalid_file_blocks_instead_of_allowing() {
         let policy = Policy { error: Some("bad".into()), ..Policy::default() };
         assert_eq!(policy.app_rule("Notes", "notes"), Rule::Block);
+    }
+
+    #[test]
+    fn uploads_limit_attachments_to_the_listed_folders() {
+        use std::path::Path;
+        let policy = Policy::parse(r#"{"uploads": ["/home/me/Downloads/agent", "/srv/share"]}"#).unwrap();
+        assert_eq!(policy.check_upload(Path::new("/home/me/Downloads/agent/resume.pdf")), Ok(()));
+        assert_eq!(policy.check_upload(Path::new("/srv/share/a/b/c.txt")), Ok(()));
+        let refused = policy.check_upload(Path::new("/home/me/.ssh/id_rsa")).unwrap_err();
+        assert!(refused.contains("outside the folders"), "{refused}");
+        assert!(refused.contains("/home/me/Downloads/agent"), "{refused}");
+        // A folder whose name only starts the same is another folder.
+        assert!(policy.check_upload(Path::new("/srv/shared/c.txt")).is_err());
+    }
+
+    #[test]
+    fn uploads_are_unrestricted_until_the_file_names_folders() {
+        use std::path::Path;
+        assert_eq!(Policy::parse("{}").unwrap().check_upload(Path::new("/etc/hosts")), Ok(()));
+        assert_eq!(Policy::parse(r#"{"uploads": null}"#).unwrap().check_upload(Path::new("/etc/hosts")), Ok(()));
+    }
+
+    #[test]
+    fn uploads_take_absolute_folders_or_home_and_refuse_the_rest() {
+        let error = Policy::parse(r#"{"uploads": ["Downloads"]}"#).unwrap_err();
+        assert!(error.contains("must list absolute folders"), "{error}");
+        assert!(Policy::parse(r#"{"uploads": "/tmp"}"#).is_err());
+        assert!(Policy::parse(r#"{"uploads": [7]}"#).is_err());
+        if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+            let policy = Policy::parse(r#"{"uploads": ["~/Downloads"]}"#).unwrap();
+            let inside = std::path::PathBuf::from(home).join("Downloads").join("a.pdf");
+            assert_eq!(policy.check_upload(&inside), Ok(()));
+        }
     }
 
     #[test]
