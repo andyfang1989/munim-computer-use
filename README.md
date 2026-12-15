@@ -328,7 +328,7 @@ You decide which apps and websites the agent may touch. Put a `policy.json` in t
   - on Linux, every pointer action (they all move the real pointer).
 
   Those calls fail with `foreground_required` before anything moves, and work that runs in the background goes ahead. `"ask"` prompts once per agent task. A tool argument cannot override the rule. Remote control from a viewer is exempt, because there you are the one driving.
-- **`"uploads"`** lists the only folders `browser_upload_file` may attach files from, as absolute paths or under `~/`, for example `{"uploads": ["~/Downloads/agent"]}`. A file anywhere else is refused before anything reaches the page. Windows and Linux for now; the macOS server does not read it yet.
+- **`"uploads"`** lists the only folders `browser_upload_file` may attach files from, as absolute paths or under `~/`, for example `{"uploads": ["~/Downloads/agent"]}`. A file anywhere else is refused before anything reaches the page. An empty list (`{"uploads": []}`) blocks every upload; omit the key to leave uploads unrestricted. Windows and Linux for now; the macOS server does not read it yet.
 - Changes apply at once, with no restart. A file that is not valid blocks everything rather than being ignored, so a typo cannot quietly turn a block into an allow.
 
 This is a guard rail for an agent that follows its instructions, not a sandbox. A coordinate click lands wherever it points, and a whole-display screenshot shows every window.

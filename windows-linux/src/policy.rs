@@ -18,8 +18,8 @@
 //! those folders; `~/` stands for the user's home. Both the file and the
 //! folders are resolved on disk before matching, so `..` or a symlink cannot
 //! point out of an allowed folder, and a broken file blocks every upload the
-//! way it blocks apps and the foreground. Without it any readable file can be
-//! attached, as before.
+//! way it blocks apps and the foreground. An empty list blocks every upload;
+//! omit the key (or set it to null) to leave uploads unrestricted, as before.
 //!
 //! Each rule is `allow`, `ask` (the user approves once per server process) or
 //! `block`. Apps match their name or id exactly, ignoring case; sites match a
@@ -73,9 +73,11 @@ pub struct Policy {
     sites: Vec<(String, Rule)>,
     /// Taking the foreground or the real pointer; unset means allow.
     foreground: Option<Rule>,
-    /// Folders browser_upload_file may attach files from. Empty when the file
-    /// sets none, and then any readable file can be attached, as before.
-    uploads: Vec<PathBuf>,
+    /// Folders browser_upload_file may attach files from. `None` when the file
+    /// has no `uploads` key (or it is null): any readable file can be attached,
+    /// as before. `Some` restricts uploads to those folders, and `Some` of an
+    /// empty list (an empty or all-blank `uploads`) blocks every upload.
+    uploads: Option<Vec<PathBuf>>,
     /// Why the file could not be used, when it exists but is not valid.
     error: Option<String>,
 }
@@ -110,7 +112,9 @@ impl Policy {
             ),
         };
         let uploads = match root.get("uploads") {
-            None | Some(Value::Null) => Vec::new(),
+            // No key (or null) leaves uploads unrestricted, as before. A list
+            // that is present — even empty — turns the restriction on.
+            None | Some(Value::Null) => None,
             Some(Value::Array(items)) => {
                 let mut folders = Vec::new();
                 for item in items {
@@ -119,6 +123,8 @@ impl Policy {
                     };
                     // A settings screen that saves an empty row must not
                     // invalidate the whole file; a blank entry names no folder.
+                    // An all-blank (or empty) list leaves no allowed folder,
+                    // which blocks every upload rather than erroring.
                     let raw = raw.trim();
                     if raw.is_empty() {
                         continue;
@@ -129,7 +135,7 @@ impl Policy {
                     }
                     folders.push(folder);
                 }
-                folders
+                Some(folders)
             }
             Some(_) => return Err("\"uploads\" must be a list of folder paths".into()),
         };
@@ -137,7 +143,8 @@ impl Policy {
     }
 
     /// Whether browser_upload_file may attach `file`: anything when the file
-    /// names no upload folders, otherwise only what is inside one of them.
+    /// has no `uploads` key, otherwise only what is inside one of the folders
+    /// it lists — and nothing at all when it lists none.
     ///
     /// A broken policy file blocks every upload, like everything else it could
     /// have covered, so a typo cannot quietly turn a block into an allow. The
@@ -148,19 +155,21 @@ impl Policy {
         if let Some(error) = &self.error {
             return Err(format!("cannot be attached: {error}, so uploads are blocked until it is fixed"));
         }
-        if self.uploads.is_empty() {
+        let Some(folders) = &self.uploads else {
             return Ok(());
+        };
+        if folders.is_empty() {
+            return Err("is blocked: the user's Computer Use policy lists no folders uploads may come from — do not try to reach it another way".into());
         }
         let real = std::fs::canonicalize(file)
             .map_err(|error| format!("cannot be resolved on this computer: {error}"))?;
-        if self
-            .uploads
+        if folders
             .iter()
             .any(|folder| std::fs::canonicalize(folder).is_ok_and(|folder| real.starts_with(folder)))
         {
             return Ok(());
         }
-        let folders: Vec<String> = self.uploads.iter().map(|folder| folder.display().to_string()).collect();
+        let folders: Vec<String> = folders.iter().map(|folder| folder.display().to_string()).collect();
         Err(format!(
             "is outside the folders the user's Computer Use policy allows uploads from ({}) — do not try to reach it another way",
             folders.join(", ")
@@ -490,7 +499,7 @@ mod tests {
             std::fs::write(file, b"x").unwrap();
         }
 
-        let policy = Policy { uploads: vec![agent.clone(), share.clone()], ..Policy::default() };
+        let policy = Policy { uploads: Some(vec![agent.clone(), share.clone()]), ..Policy::default() };
         assert_eq!(policy.check_upload(&inside_agent), Ok(()));
         assert_eq!(policy.check_upload(&inside_share), Ok(()));
         let refused = policy.check_upload(&outside).unwrap_err();
@@ -514,9 +523,9 @@ mod tests {
     // turns a block into an allow.
     #[test]
     fn a_broken_policy_file_blocks_uploads_instead_of_allowing() {
-        // Even with no folders listed (uploads empty), the error wins.
+        // The error wins even over an unrestricted (no key) policy.
         let broken = Policy { error: Some("the policy file is invalid: oops".into()), ..Policy::default() };
-        assert!(broken.uploads.is_empty());
+        assert!(broken.uploads.is_none());
         let refused = broken.check_upload(Path::new("/etc/hosts")).unwrap_err();
         assert!(refused.contains("invalid"), "{refused}");
         // End to end: a mistake in the uploads key itself invalidates the file,
@@ -540,7 +549,7 @@ mod tests {
         std::fs::write(&ok, b"x").unwrap();
         std::fs::write(&secret, b"x").unwrap();
 
-        let policy = Policy { uploads: vec![agent.clone()], ..Policy::default() };
+        let policy = Policy { uploads: Some(vec![agent.clone()]), ..Policy::default() };
         assert_eq!(policy.check_upload(&ok), Ok(()));
         let escape = agent.join("../secret.txt");
         assert!(policy.check_upload(&escape).is_err(), "a ../ escape must be refused");
@@ -561,7 +570,7 @@ mod tests {
         let link = agent.join("link");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
 
-        let policy = Policy { uploads: vec![agent.clone()], ..Policy::default() };
+        let policy = Policy { uploads: Some(vec![agent.clone()]), ..Policy::default() };
         assert!(policy.check_upload(&link).is_err(), "a symlink out of the folder must be refused");
 
         std::fs::remove_dir_all(&root).ok();
@@ -579,7 +588,7 @@ mod tests {
         let file = agent.join("File.PDF");
         std::fs::write(&file, b"x").unwrap();
 
-        let policy = Policy { uploads: vec![root.join("agent")], ..Policy::default() };
+        let policy = Policy { uploads: Some(vec![root.join("agent")]), ..Policy::default() };
         let wrong_case = root.join("AGENT").join("file.pdf");
         assert_eq!(policy.check_upload(&wrong_case), Ok(()));
 
@@ -592,13 +601,28 @@ mod tests {
         assert!(error.contains("must list absolute folders"), "{error}");
         assert!(Policy::parse(r#"{"uploads": "/tmp"}"#).is_err());
         assert!(Policy::parse(r#"{"uploads": [7]}"#).is_err());
-        // Blank rows name no folder and are skipped, not treated as errors.
-        assert!(Policy::parse(r#"{"uploads": ["", "  "]}"#).unwrap().uploads.is_empty());
         // "~/" expands to the user's home, and the stored folder is absolute.
         if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
             let policy = Policy::parse(r#"{"uploads": ["~/Downloads"]}"#).unwrap();
-            assert_eq!(policy.uploads, vec![PathBuf::from(home).join("Downloads")]);
+            assert_eq!(policy.uploads, Some(vec![PathBuf::from(home).join("Downloads")]));
         }
+    }
+
+    // Finding 1: a present `uploads` turns the restriction on, so an empty or
+    // all-blank list blocks every upload (the way to say "no uploads"), while
+    // an absent key or null stays unrestricted. A blank row is still skipped
+    // rather than invalidating the file.
+    #[test]
+    fn a_present_but_empty_uploads_blocks_every_upload() {
+        for json in [r#"{"uploads": []}"#, r#"{"uploads": ["", "  "]}"#] {
+            let policy = Policy::parse(json).unwrap();
+            assert_eq!(policy.uploads.as_deref(), Some(&[][..]), "{json} should parse to a present, empty list");
+            let refused = policy.check_upload(Path::new("/etc/hosts")).unwrap_err();
+            assert!(refused.contains("no folders"), "{json}: {refused}");
+        }
+        // Omitting the key (or null) keeps uploads unrestricted, as before.
+        assert_eq!(Policy::parse("{}").unwrap().check_upload(Path::new("/etc/hosts")), Ok(()));
+        assert_eq!(Policy::parse(r#"{"uploads": null}"#).unwrap().check_upload(Path::new("/etc/hosts")), Ok(()));
     }
 
     #[test]
