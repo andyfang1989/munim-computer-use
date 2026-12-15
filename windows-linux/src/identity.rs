@@ -150,6 +150,18 @@ pub fn env_var(suffix: &str) -> Option<String> {
     lookup_tunable(get(), suffix, &|name| std::env::var(name).ok())
 }
 
+/// An on/off tunable such as `BROWSER` or `REMOTE_CONTROL`: `None` when it is
+/// not set, so each caller keeps its own default. Every flag reads the same
+/// words, as the macOS server's do: `0`, `false`, `off` and `no` (any case,
+/// spaces ignored) turn it off, and any other value turns it on.
+pub fn env_flag(suffix: &str) -> Option<bool> {
+    env_var(suffix).map(|raw| parse_flag(&raw))
+}
+
+fn parse_flag(raw: &str) -> bool {
+    !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+}
+
 /// Remote-desktop mode: this process drives the machine for a person watching
 /// its screen from another one, so input takes over the real pointer and
 /// keyboard instead of being routed to a window in the background. Off unless
@@ -158,16 +170,7 @@ pub fn env_var(suffix: &str) -> Option<String> {
 /// A host that runs an agent as well keeps it in a separate process, which
 /// stays in background mode.
 pub fn remote_control() -> bool {
-    match env_var("REMOTE_CONTROL") {
-        Some(value) => {
-            let value = value.trim();
-            value == "1"
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("on")
-                || value.eq_ignore_ascii_case("yes")
-        }
-        None => false,
-    }
+    env_flag("REMOTE_CONTROL").unwrap_or(false)
 }
 
 fn lookup_tunable(
@@ -560,5 +563,15 @@ mod tests {
         assert!(!valid_host_name("Com.Upper"));
         assert!(!valid_host_name("a..b"));
         assert!(!valid_host_name("has-dash"));
+    }
+
+    #[test]
+    fn on_off_flags_read_the_same_words_as_the_macos_server() {
+        for off in ["0", "false", "off", "no", " Off ", "FALSE", "No\n"] {
+            assert!(!parse_flag(off), "{off:?} should turn a flag off");
+        }
+        for on in ["1", "true", "on", "yes", " TRUE ", "Yes"] {
+            assert!(parse_flag(on), "{on:?} should turn a flag on");
+        }
     }
 }
