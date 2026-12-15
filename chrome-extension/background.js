@@ -657,6 +657,7 @@ function isAttachable(url) {
 
 /// Drop every trace of one tab from one client's bookkeeping.
 function forgetTab(clientId, tabId) {
+  tabUrls.delete(tabId);
   const state = clients.get(clientId);
   if (state) {
     state.tabs.delete(tabId);
@@ -4387,7 +4388,7 @@ async function waitForReadiness(p) {
   while (true) {
     // Recheck on every observation: the action or a redirect may leave the
     // allowed site during the wait. Never evaluate selectors on a blocked page.
-    await checkTab(requireClientId(p), p.tabId, p.sites, "read");
+    await checkTab(requireClientId(p), p.tabId, p.sites, "read", { fresh: true });
     // An explicit DOM condition is independent of document/resource loading.
     // In particular, a slow image must not hide an already-rendered dialog.
     let res;
@@ -4461,7 +4462,7 @@ async function withState(p, result) {
   if (pending && !result?.jsDialog) result = openedDialog(pending, result);
   if (p.returnState !== true) return result;
   const readiness = p.waitForSelector !== undefined ? await waitForReadiness(p) : await settle(p.tabId);
-  await checkTab(requireClientId(p), p.tabId, p.sites, "read");
+  await checkTab(requireClientId(p), p.tabId, p.sites, "read", { fresh: true });
   return { ...result, readiness, snapshot: await snapshot(p.tabId, { access: p }) };
 }
 
@@ -4729,11 +4730,25 @@ function frameAllowed(access, url) {
   return rule === "ask" && approvedOrigins.get(access?.clientId)?.has(originOf(url)) === true;
 }
 
-/** Check the page a tab is showing right now, for commands that act on a tab. */
-async function checkTab(clientId, tabId, rules, action) {
+/**
+ * tabId → the address the tab was last seen on, for site checks. Every
+ * command checks the page before it acts, and asking Chrome each time cost a
+ * round trip per command (two on a snapshot). navigate records where it sent
+ * the tab; the checks that run right after an action (return_state,
+ * wait_for_selector) pass `fresh`, since that action may have moved the page.
+ */
+const tabUrls = new Map();
+
+/** Check the page a tab is showing, for commands that act on a tab. */
+async function checkTab(clientId, tabId, rules, action, { fresh = false } = {}) {
   if (!Array.isArray(rules) || rules.length === 0) return;
-  const tab = await chrome.tabs.get(tabId);
-  await checkSite(clientId, tab.pendingUrl || tab.url || "", rules, action);
+  let url = fresh ? undefined : tabUrls.get(tabId);
+  if (url === undefined) {
+    const tab = await chrome.tabs.get(tabId);
+    url = tab.pendingUrl || tab.url || "";
+    tabUrls.set(tabId, url);
+  }
+  await checkSite(clientId, url, rules, action);
 }
 
 // Prompts the user answers in a small extension window: approving a site under
@@ -5114,7 +5129,9 @@ const handlers = {
     // deciding to. The agent answers it first, explicitly.
     if (dialogs.has(p.tabId)) throw dialogPendingError(p.tabId, dialogs.get(p.tabId));
     await checkSite(clientId, p.url, p.sites, "open");
-    return withState(p, await navigate(p.tabId, p.url));
+    const navigated = await navigate(p.tabId, p.url);
+    tabUrls.set(p.tabId, p.url);
+    return withState(p, navigated);
   },
   snapshot: async (p) => {
     validateReadiness(p);
@@ -5290,6 +5307,7 @@ chrome.tabs.onCreated.addListener(claimChildTab);
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   siteFavicons.delete(tabId);
+  tabUrls.delete(tabId);
   agentInputAt.delete(tabId);
   forgetPage(tabId);
   forgetFrames(tabId);

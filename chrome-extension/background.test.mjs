@@ -1152,6 +1152,44 @@ test("the most specific site rule wins", async () => {
   await call("close_tab", { tabId: opened.tabId });
 });
 
+test("site checks ask Chrome for a tab's address once, not before every command", async () => {
+  // Earlier tests move the fake tab's url by hand; a real tab only moves
+  // through navigate, which records it.
+  vm.runInContext("tabUrls.clear()", extensionContext);
+  pageEval = () => ({ result: { value: { title: "T", url: "https://shop.example/", elements: [] } } });
+  const realGet = chrome.tabs.get;
+  let lookups = 0;
+  chrome.tabs.get = async (id) => {
+    if (id === pageTab) lookups++;
+    return realGet(id);
+  };
+  const commands = async (params) => {
+    const before = lookups;
+    await call("snapshot", { tabId: pageTab, ...params });
+    await call("snapshot", { tabId: pageTab, ...params });
+    await call("read", { tabId: pageTab, ...params });
+    return lookups - before;
+  };
+  try {
+    const withoutRules = await commands({});
+    const withRules = await commands({ sites: [{ pattern: "bank.example", rule: "block" }] });
+    assert.ok(withRules - withoutRules <= 1, `site checks looked the tab up ${withRules - withoutRules} times`);
+  } finally {
+    chrome.tabs.get = realGet;
+    pageEval = () => ({ result: { value: {} } });
+  }
+});
+
+test("navigate records the new address, so the next check is against it", async () => {
+  const sites = [{ pattern: "bank.example", rule: "block" }];
+  const tab = tabs.get(pageTab);
+  const before = tab.url;
+  await call("navigate", { tabId: pageTab, url: "https://news.example/", sites });
+  const error = await refuses("navigate", { tabId: pageTab, url: "https://bank.example/", sites });
+  assert.match(error, /blocked by the user's Computer Use policy/);
+  await call("navigate", { tabId: pageTab, url: before, sites });
+});
+
 test("an ask rule opens one approval prompt per origin and task", async () => {
   const sites = [{ pattern: "mail.example", rule: "ask" }];
   const before = openedWindows.length;
