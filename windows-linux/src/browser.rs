@@ -1800,11 +1800,13 @@ fn describe_hover(tab: i64, result: &Value) -> String {
 const UPLOAD_MAX_FILES: usize = 50;
 
 /// browser_upload_file's paths, checked before anything is sent: each must be
-/// an absolute path of a regular file this process can read. The extension
-/// reaches this server over native messaging, so this is the machine running
-/// Chrome, where Chrome will read the files. Chrome itself attaches a missing
-/// path without complaint, as a file the site then fails to read.
+/// an absolute path of a regular file this process can read, inside the
+/// folders the user's policy allows uploads from when it names any. The
+/// extension reaches this server over native messaging, so this is the machine
+/// running Chrome, where Chrome will read the files. Chrome itself attaches a
+/// missing path without complaint, as a file the site then fails to read.
 fn check_upload_paths(args: &Value) -> Result<(), String> {
+    let policy = crate::policy::current();
     let Some(paths) = args.get("paths").and_then(Value::as_array) else {
         return Err("missing required argument 'paths' (absolute paths of the files to attach)".into());
     };
@@ -1829,6 +1831,7 @@ fn check_upload_paths(args: &Value) -> Result<(), String> {
                 Err(error) => Some(format!("cannot be read: {error}")),
             }
         };
+        let problem = problem.or_else(|| policy.check_upload(file).err());
         if let Some(problem) = problem {
             return Err(format!(
                 "not attached: {text} {problem}. Paths are on the computer running Chrome and this server; \
